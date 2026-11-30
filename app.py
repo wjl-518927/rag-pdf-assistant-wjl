@@ -1,105 +1,190 @@
 import gradio as gr
 import os
 import uuid
+import time
+import fitz  # PyMuPDF
+import pdfplumber
+from docx import Document
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams, PointStruct
 from sentence_transformers import SentenceTransformer
 from openai import OpenAI
 from dotenv import load_dotenv
+from database import SessionLocal, DocumentRecord  # 导入刚才写的数据库配置
+import hashlib 
+from datetime import timedelta
 
-# 加载环境变量
 load_dotenv()
-
-# 强制使用本地模型缓存
-os.environ["HF_HUB_OFFLINE"] = "1"
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
 # ================= 初始化 =================
 print("⏳ 正在加载模型与数据库...")
 embedding_model = SentenceTransformer('BAAI/bge-small-zh-v1.5')
 qdrant_client = QdrantClient(host="localhost", port=6333)
-
-# ================= 大模型配置 =================
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 llm_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
-MODEL_NAME = "deepseek-chat"
 
-COLLECTION_NAME = "cs_knowledge_base"
+COLLECTION_NAME = "user_documents"
 
+# 确保向量集合存在
 if not qdrant_client.collection_exists(collection_name=COLLECTION_NAME):
     qdrant_client.create_collection(
         collection_name=COLLECTION_NAME,
         vectors_config=VectorParams(size=512, distance=Distance.COSINE),
     )
 
-# ================= 后端逻辑函数 =================
-def process_pdf(file):
-    txt_path = "data/test_clean.txt"
-    if not os.path.exists(txt_path):
-        return "⚠️ 找不到 data/test_clean.txt 文件！"
-        
-    with open(txt_path, "r", encoding="utf-8") as f:
-        full_text = f.read()
-        
-    # 每次解析前，先清空旧集合，防止历史数据污染
-    if qdrant_client.collection_exists(collection_name=COLLECTION_NAME):
-        qdrant_client.delete_collection(collection_name=COLLECTION_NAME)
-        print("🧹 检测到旧数据，已自动清空向量库。")
-        
-    qdrant_client.create_collection(
-        collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(size=512, distance=Distance.COSINE),
-    )
+# ================= 核心逻辑：解析与入库 =================
+def process_file(file):
+    if file is None:
+        return "⚠️ 请先上传一个文件。"
     
-    # ================= 语义切块 =================
+    file_path = file.name
+    filename = os.path.basename(file_path)
+    ext = os.path.splitext(filename)[1].lower()
+    
+      # ================= 新增：文件指纹去重 =================
+    # 计算文件的 MD5 哈希值
+    hasher = hashlib.md5()
+    with open(file_path, 'rb') as f:
+        buf = f.read()
+        hasher.update(buf)
+    file_hash = hasher.hexdigest()
+    
+    db = SessionLocal()
+    try:
+        # 查库，看看这个哈希值是不是已经存在了
+        existing_doc = db.query(DocumentRecord).filter(DocumentRecord.file_hash == file_hash).first()
+        if existing_doc:
+            return f"⚠️ 文件《{filename}》已经上传过了，请勿重复添加！"
+    except Exception as e:
+        print(f"查重失败: {e}")
+    finally:
+        db.close()
+    # ======================================================
+    # 1. 解析文件
+    full_text = ""
+    try:
+        if ext == ".pdf":
+            with pdfplumber.open(file_path) as pdf:
+                for page in pdf.pages:
+                    text = page.extract_text()
+                    if text:
+                        full_text += text + "\n"
+        elif ext == ".docx":
+            doc = Document(file_path)
+            for para in doc.paragraphs:
+                if para.text.strip():
+                    full_text += para.text + "\n"
+        else:
+            return f"❌ 暂不支持 {ext} 格式，请上传 PDF 或 DOCX。"
+    except Exception as e:
+        return f"❌ 文件解析失败: {str(e)}"
+        
+    if not full_text.strip():
+        return "⚠️ 解析出的内容为空，可能是扫描版或图片文件。"
+
+    # 2. 切块 (保留自然段换行)
     paragraphs = full_text.split('\n')
     chunks = []
     current_chunk = ""
-    
     for p in paragraphs:
         p = p.strip()
-        if not p:
-            continue
+        if not p: continue
         if len(current_chunk) + len(p) < 400:
             current_chunk += p + "\n"
         else:
-            if len(current_chunk) > 50:
-                chunks.append(current_chunk.strip())
+            if len(current_chunk) > 50: chunks.append(current_chunk.strip())
             current_chunk = p + "\n"
-            
-    if len(current_chunk) > 50:
-        chunks.append(current_chunk.strip())
+    if len(current_chunk) > 50: chunks.append(current_chunk.strip())
 
-    # ================= 正则二次审查（白名单保底） =================
-    print(f"🕵️ 正在进行正则过滤，共 {len(chunks)} 个片段...")
-    
-    # 只要包含这些核心词，就认为是有效数据
-    valid_keywords = ["U-Net", "UCTransNet", "CTrans", "CCT", "CCA", "Transformer", "编码器", "解码器", "医学图像", "分割"]
-    
-    clean_chunks = []
-    for chunk in chunks:
-        # 只要包含白名单中的任何一个词，就保留
-        if any(k in chunk for k in valid_keywords):
-            clean_chunks.append(chunk)
-        else:
-            print(f"🗑️ 已过滤无关块: {chunk[:20]}...")
-            
-    if not clean_chunks:
-        print("⚠️ 警告：过滤太严，所有块都被删光了！请检查切块或关键词。")
-        return "⚠️ 解析失败：所有片段都被判定为无效噪音。请调整切块策略或过滤词表。"
-        
-    print(f"✅ 审查完成，保留了 {len(clean_chunks)} 个有效片段。")
-
-    # ================= 向量化入库 =================
+    # 3. 向量化并存入 Qdrant
     points = []
-    for chunk in clean_chunks: 
+    for chunk in chunks:
         vector = embedding_model.encode(chunk).tolist()
-        points.append(PointStruct(id=str(uuid.uuid4()), vector=vector, payload={"text": chunk}))
-        
+        points.append(PointStruct(
+            id=str(uuid.uuid4()), 
+            vector=vector, 
+            payload={"text": chunk, "source": filename}
+        ))
+    
+    # 👈 注意：这里变成了纯粹的追加写入（upsert），不再清空旧集合
     qdrant_client.upsert(collection_name=COLLECTION_NAME, wait=True, points=points)
-    return f"✅ 解析成功！共存入 {len(clean_chunks)} 个纯净片段。现在可以开始提问了！"
+    
+    # 4. 写入 PostgreSQL 数据库
+    db = SessionLocal()
+    try:
+        new_record = DocumentRecord(
+            filename=filename, 
+            file_type=ext, 
+            file_hash=file_hash,  # 👈 存入文件指纹
+            status="成功入库"
+        )
+        db.add(new_record)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"数据库记录失败: {e}")
+    finally:
+        db.close()
+        
+    return f"✅ 解析成功！文件《{filename}》追加了 {len(chunks)} 个片段入库。您现在可以继续上传，或直接提问。"
 
+# ================= 核心逻辑：清空数据库 =================
+def clear_database():
+    try:
+        # 1. 清空 Qdrant 向量库
+        if qdrant_client.collection_exists(collection_name=COLLECTION_NAME):
+            qdrant_client.delete_collection(collection_name=COLLECTION_NAME)
+            print(f"🧹 向量库 {COLLECTION_NAME} 已彻底清空。")
+        
+        # 重建空集合，防止后续上传报错
+        qdrant_client.create_collection(
+            collection_name=COLLECTION_NAME,
+            vectors_config=VectorParams(size=512, distance=Distance.COSINE),
+        )
 
-def chat_with_paper(question, history):
+        # 2. 清空 PostgreSQL 中的文件记录
+        db = SessionLocal()
+        try:
+            db.query(DocumentRecord).delete() # 删除表里所有记录
+            db.commit()
+            print("🧹 PostgreSQL 中的文件历史记录已清空。")
+        except Exception as e:
+            db.rollback()
+            print(f"清空业务数据库失败: {e}")
+        finally:
+            db.close()
+
+        return "✅ 所有历史数据（向量库 + 业务数据库）已成功清空，系统已重置！"
+    except Exception as e:
+        return f"❌ 清空失败: {str(e)}"
+
+# ================= 核心逻辑：查询文件列表 =================
+def list_documents(timezone_offset_str):
+    db = SessionLocal()
+    try:
+        records = db.query(DocumentRecord).all()
+        if not records:
+            return "📭 当前知识库为空，还没有上传任何文件。"
+        
+        # 直接把传进来的字符串转成整数，比如把 "+8" 变成 8
+        offset_hours = int(timezone_offset_str) 
+        
+        result = f"📊 **当前数据库中的文件列表（基于 {timezone_offset_str}）：**\n\n"
+        for r in records:
+            # 动态加上时区偏移量
+            local_time = r.upload_time + timedelta(hours=offset_hours)
+            time_str = local_time.strftime("%Y-%m-%d %H:%M:%S")
+            
+            result += f"- 📄 **{r.filename}** (类型: {r.file_type.upper()}, 上传时间: {time_str}, 状态: {r.status})\n"
+        result += f"\n共计 **{len(records)}** 份文件。"
+        return result
+    except Exception as e:
+        return f"❌ 查询失败: {str(e)}"
+    finally:
+        db.close()
+
+# ================= 对话逻辑 =================
+def chat_with_doc(question, history):
     if not question:
         return "", history
     
@@ -107,7 +192,7 @@ def chat_with_paper(question, history):
     search_result = qdrant_client.query_points(
         collection_name=COLLECTION_NAME,
         query=query_vector,
-        limit=3
+        limit=4
     )
     
     if not search_result.points:
@@ -116,18 +201,15 @@ def chat_with_paper(question, history):
         return "", history
         
     contexts = [hit.payload['text'] for hit in search_result.points]
+    sources = list(set([hit.payload['source'] for hit in search_result.points])) # 提取来源
+    
     context_text = "\n\n---\n\n".join(contexts)
     
-    print(f"\n🔍【Qdrant 捞出的真实原文】:\n{context_text}\n")
-
     prompt = f"""
     【系统指令】
     你是一个严谨的文档问答机器。你唯一的任务是从下方的【背景知识】中提取信息来回答用户。
-    
-    【严禁事项】
-    1. 绝对禁止使用你预训练记忆中的任何知识！哪怕你确信答案，只要【背景知识】中没有，你也必须装作不知道。
-    2. 如果【背景知识】中的内容与问题无关，请直接且仅回复这一句话：“对不起，在提供的文档中未找到相关答案。”
-    3. 不要向用户解释原因，不要输出文档之外的内容。
+    如果【背景知识】中找不到答案，请直接回复：“对不起，在提供的文档中未找到相关答案。”
+    不要使用你预训练的知识。
 
     【背景知识】：
     {context_text}
@@ -138,7 +220,7 @@ def chat_with_paper(question, history):
     
     try:
         response = llm_client.chat.completions.create(
-            model=MODEL_NAME,
+            model="deepseek-chat",
             messages=[
                 {"role": "system", "content": "你是一个严谨的文档问答助手。"},
                 {"role": "user", "content": prompt}
@@ -146,6 +228,8 @@ def chat_with_paper(question, history):
             temperature=0.1
         )
         answer = response.choices[0].message.content
+        # 在回答末尾附带来源引用，极大提升信任度
+        answer += f"\n\n*(信息来源: {', '.join(sources)})*"
     except Exception as e:
         answer = f"❌ 调用模型失败: {str(e)}"
         
@@ -154,25 +238,45 @@ def chat_with_paper(question, history):
     return "", history
 
 # ================= 前端界面 =================
-with gr.Blocks(title="文档智能问答系统") as demo:
-    gr.Markdown("# 📚 专属文档问答系统")
-    gr.Markdown("请确保 data/test_clean.txt 文件已准备好，点击解析入库后即可提问。")
+with gr.Blocks(title="企业级文档智能问答系统") as demo:
+    gr.Markdown("# 📂 企业级多格式文档问答系统")
+    gr.Markdown("支持 PDF 与 Word 上传，自动解析入库。向量与元数据双库分离存储。")
     
     with gr.Row():
         with gr.Column(scale=1):
-            file_input = gr.File(label="上传文件 (目前代码直接读取 txt)", file_types=[".pdf"])
-            upload_btn = gr.Button("开始解析文档", variant="primary")
-            status_text = gr.Textbox(label="解析状态", interactive=False, lines=3)
+            file_input = gr.File(label="上传 PDF / Word 文档", file_types=[".pdf", ".docx"])
+            upload_btn = gr.Button("开始解析并入库", variant="primary")
+             # 👇 新增：时区选择下拉框
+            timezone_dropdown = gr.Dropdown(
+                choices=["+8", "-5", "0", "+9"], # 只留纯数字
+                value="+8",
+                label="选择时区偏移量 (例如北京时间是+8)"
+            )
+            # 👇 新增：清空数据库按钮
+            list_btn = gr.Button("📋 查看当前知识库文件", variant="secondary")
+            clear_db_btn = gr.Button("🗑️ 清空当前知识库", variant="stop")
+            
+            status_text = gr.Textbox(label="操作状态", interactive=False, lines=4)
             
         with gr.Column(scale=2):
             chatbot = gr.Chatbot(label="对话记录", height=500)
             with gr.Row():
-                msg = gr.Textbox(label="输入你的问题", placeholder="例如：CTrans模块由哪两个子模块组成？", scale=4)
-                clear = gr.Button("清空对话")
+                msg = gr.Textbox(label="输入你的问题", placeholder="例如：这份文档讲了什么？", scale=4)
+                clear_chat_btn = gr.Button("清空对话屏幕")
                 
-    upload_btn.click(process_pdf, inputs=file_input, outputs=status_text)
-    msg.submit(chat_with_paper, inputs=[msg, chatbot], outputs=[msg, chatbot])
-    clear.click(lambda: None, None, chatbot, queue=False)
+    # 绑定事件
+    upload_btn.click(process_file, inputs=file_input, outputs=status_text)
+    
+    # 👇 新增：绑定清空数据库事件
+     # 👇 把下拉框的选项作为输入，传给 list_documents 函数
+    list_btn.click(
+        list_documents, 
+        inputs=timezone_dropdown,  # 输入是下拉框的值
+        outputs=status_text
+    )
+    clear_db_btn.click(clear_database, inputs=None, outputs=status_text)
+    msg.submit(chat_with_doc, inputs=[msg, chatbot], outputs=[msg, chatbot])
+    clear_chat_btn.click(lambda: None, None, chatbot, queue=False) # 注意这里改了个名字避免冲突
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860)
