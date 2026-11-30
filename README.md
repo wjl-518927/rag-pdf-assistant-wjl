@@ -1,15 +1,14 @@
-# 📚 智能文档问答系统 (RAG-Based PDF QA System)
+# 📚 企业级智能文档问答系统 (Enterprise RAG-Based QA System)
 
-一个完全从零手搓的 RAG（检索增强生成）应用。支持解析长文本、向量化存储、语义检索、**Rerank 重排序**、**数据防污染清洗**，并结合本地/云端大模型实现精准问答。
+一个完全从零手搓的 RAG（检索增强生成）全栈应用。支持多格式文档实时上传、元数据管理、语义检索、Rerank 精排，并结合本地/云端大模型实现高精度的企业级私有知识库问答。
 
 ## 🌟 核心亮点
 
-- **全链路自研**：未依赖 LangChain 等重型框架，纯手写实现了文档清洗、语义切块、Embedding 向量化、Qdrant 检索、Rerank 精排与 Prompt 拼接。
-- **两阶段检索架构 (Two-Stage Retrieval)**：引入 `bge-reranker-base` 交叉编码器（Cross-Encoder），构建了“向量粗排召回 Top-10 + Rerank 精排 Top-3”的进阶架构，有效解决了向量检索的语义漂移问题。
-- **数据防污染与正则拦截**：每次入库前自动销毁并重建 Collection。在经历“高仿脏数据”压力测试后，升级为**自然段语义切块**，并引入**正则白名单过滤**，成功从物理层面切断了垃圾数据的污染。
-- **严谨的量化评估体系**：内置基于 **LLM as a Judge（大模型裁判）** 的自动化评估脚本，引入 A/B 测试对比调优效果，量化输出准确率与延迟数据。
-- **复杂文档解析方案**：内置针对 PDF 页眉、页脚、参考文献的过滤规则，并解决了 `(cid:xxxx)` 字体加密乱码问题（通过 PaddleOCR 方案）。
-- **全栈交互界面**：基于 Gradio 搭建完整的 Web 端交互界面，支持文件上传与多轮对话记录展示。
+- **全链路自研与双库联动架构**：未依赖 LangChain 等重型框架。引入 **PostgreSQL** 管理业务元数据（文件信息、上传时间、状态），使用 **Qdrant** 专注向量检索，实现业务层与向量层的彻底解耦。
+- **企业级数据防污染与去重**：内置 **MD5 文件指纹校验**机制，毫秒级拦截重复上传，从源头杜绝向量库污染；提供一键清空知识库（双库重置）功能，确保环境纯净。
+- **多格式文档实时解析引擎**：摆脱硬编码测试数据，支持用户通过 Web 端上传 PDF 与 Word（.docx）文件，动态提取文本并自动清洗（包括解决复杂 PDF 字体加密问题）。
+- **两阶段检索架构 (Two-Stage Retrieval)**：引入 `bge-reranker-base` 交叉编码器，构建“向量粗排召回 + Rerank 精排”架构，有效解决向量检索的语义漂移问题。
+- **高可用防幻觉约束**：通过严格的系统 Prompt 约束大模型，并利用正则白名单过滤非领域噪音；回答末尾自动附带**信息来源引用**（Traceability），增强企业级应用的可信度。
 
 ## 📊 性能评估与调优数据 (Performance & Eval)
 
@@ -25,19 +24,19 @@
 
 ## 🛠️ 技术栈
 
-- **前端交互**: Gradio
-- **后端服务**: FastAPI, Uvicorn
+- **前端交互**: Gradio (支持时区切换、文件列表展示)
+- **后端服务**: FastAPI 架构, Python
 - **向量数据库**: Qdrant (Docker 部署)
-- **关系型数据库**: PostgreSQL (Docker 部署)
+- **关系型数据库**: PostgreSQL + SQLAlchemy (Docker 部署)
 - **Embedding 向量化**: BAAI/bge-small-zh-v1.5
 - **Rerank 重排序**: BAAI/bge-reranker-base
 - **本地推理**: Ollama (Qwen2.5-7B)
 - **云端大模型**: DeepSeek API
-- **文档解析**: PyMuPDF, PaddleOCR
+- **文档解析**: PyMuPDF, pdfplumber, python-docx
 
 ## 🚀 快速启动
 
-1. 确保 Qdrant 容器正在运行 (`docker start qdrant-db`)
+1. 确保 Qdrant 与 PostgreSQL 容器正在运行 (`docker start qdrant-db pg-db`)
 2. 激活虚拟环境 (`source venv/bin/activate`)
 3. 启动 Web UI (`python app.py`)
 4. 访问 `http://127.0.0.1:7860`
