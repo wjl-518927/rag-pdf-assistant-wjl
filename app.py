@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from database import SessionLocal, DocumentRecord  # 导入刚才写的数据库配置
 import hashlib 
 from datetime import timedelta
+import json
 
 load_dotenv()
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
@@ -188,53 +189,82 @@ def chat_with_doc(question, history):
     if not question:
         return "", history
     
-    query_vector = embedding_model.encode(question).tolist()
-    search_result = qdrant_client.query_points(
-        collection_name=COLLECTION_NAME,
-        query=query_vector,
-        limit=4
-    )
-    
-    if not search_result.points:
-        history.append({"role": "user", "content": question})
-        history.append({"role": "assistant", "content": "知识库为空，请先上传文档。"})
-        return "", history
-        
-    contexts = [hit.payload['text'] for hit in search_result.points]
-    sources = list(set([hit.payload['source'] for hit in search_result.points])) # 提取来源
-    
-    context_text = "\n\n---\n\n".join(contexts)
-    
-    prompt = f"""
-    【系统指令】
-    你是一个严谨的文档问答机器。你唯一的任务是从下方的【背景知识】中提取信息来回答用户。
-    如果【背景知识】中找不到答案，请直接回复：“对不起，在提供的文档中未找到相关答案。”
-    不要使用你预训练的知识。
-
-    【背景知识】：
-    {context_text}
-
-    【用户问题】：
-    {question}
-    """
-    
     try:
+        # 1. 检索
+        query_vector = embedding_model.encode(question).tolist()
+        search_result = qdrant_client.query_points(
+            collection_name=COLLECTION_NAME,
+            query=query_vector,
+            limit=4
+        )
+        
+        if not search_result.points:
+            history.append({"role": "user", "content": question})
+            history.append({"role": "assistant", "content": "知识库为空，请先上传文档。"})
+            return "", history
+            
+        contexts = [hit.payload['text'] for hit in search_result.points]
+        context_text = "\n\n---\n\n".join(contexts)
+        
+        # 2. 拼装 Prompt (加入 Few-Shot 与 JSON 约束)
+        prompt = f"""
+        【系统指令】
+        你是一个严谨的文档问答机器。你唯一的任务是从下方的【背景知识】中提取信息来回答用户。
+        绝对禁止使用你预训练记忆中的任何知识！
+        如果【背景知识】中找不到答案，请直接回复“未找到相关答案”。
+
+        【参考示例】
+        用户问题：今天天气怎么样？
+        AI 回答：{{"answer": "未找到相关答案", "sources": "无"}}
+
+        【背景知识】：
+        {context_text}
+
+        【用户问题】：
+        {question}
+
+        【输出要求】
+        请严格以 JSON 格式输出，不要包含任何 Markdown 标记（如 ```json ），格式如下：
+        {{
+            "answer": "你的回答内容，如果找不到请填'未找到相关答案'",
+            "sources": "该回答依据的文件名列表（从背景知识中提取），用逗号分隔"
+        }}
+        """
+        
+        # 3. 调用大模型
         response = llm_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "你是一个严谨的文档问答助手。"},
+                {"role": "system", "content": "你是一个严谨的文档问答助手。只输出纯 JSON，不要输出 Markdown 格式。"},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1
         )
-        answer = response.choices[0].message.content
-        # 在回答末尾附带来源引用，极大提升信任度
-        answer += f"\n\n*(信息来源: {', '.join(sources)})*"
-    except Exception as e:
-        answer = f"❌ 调用模型失败: {str(e)}"
+        raw_answer = response.choices[0].message.content.strip()
         
-    history.append({"role": "user", "content": question})
-    history.append({"role": "assistant", "content": answer})
+        # 4. 解析 JSON (加入强容错)
+        import json
+        # 清理掉可能被大模型自作主张加上的 ```json 和 ``` 标记
+        raw_answer = raw_answer.replace("```json", "").replace("```", "").strip()
+        
+        try:
+            result_json = json.loads(raw_answer)
+            answer_text = str(result_json.get("answer", "解析出错"))
+            sources_text = str(result_json.get("sources", "未知"))
+        except json.JSONDecodeError:
+            # 保底：如果大模型抽风没输出合法 JSON，就原样展示
+            answer_text = raw_answer
+            sources_text = "未知"
+
+        final_answer = f"{answer_text}\n\n*(引用来源: {sources_text})*"
+        
+    except Exception as e:
+        # 捕获所有后端错误，防止前端崩溃
+        final_answer = f"❌ 系统内部错误: {str(e)}"
+        
+    # 5. 将结果追加到对话历史 (强制转换类型防错)
+    history.append({"role": "user", "content": str(question)})
+    history.append({"role": "assistant", "content": str(final_answer)})
     return "", history
 
 # ================= 前端界面 =================
